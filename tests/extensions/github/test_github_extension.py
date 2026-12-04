@@ -31,6 +31,7 @@ from tests.parity_helpers import (
     HAS_PWSH,
     POWERSHELL_EXE,
     WINDOWS_POWERSHELL,
+    make_python3_path_shim,
 )
 
 
@@ -157,7 +158,7 @@ class TestManifest:
 
         m = ExtensionManifest(EXT_DIR / "extension.yml")
         assert m.id == "github"
-        assert m.version == "1.0.5"
+        assert m.version == "1.0.7"
         assert [c["name"] for c in m.commands] == [COMMAND_NAME]
 
     def test_manifest_does_not_restore_legacy_alias(self):
@@ -846,6 +847,63 @@ class TestResolveTasksPowerShellParity:
         assert payload["TASKS"] == str(feature / "tasks.md")
         assert payload["AVAILABLE_DOCS"] == ["tasks.md"]
 
+    @pytest.mark.parametrize(
+        "exe",
+        [
+            pytest.param(
+                "pwsh",
+                marks=pytest.mark.skipif(not HAS_PWSH, reason="pwsh not available"),
+                id="pwsh",
+            ),
+            pytest.param(
+                WINDOWS_POWERSHELL,
+                marks=pytest.mark.skipif(
+                    not WINDOWS_POWERSHELL, reason="Windows PowerShell 5.1 not available"
+                ),
+                id="windows-powershell-5.1",
+            ),
+        ],
+    )
+    def test_json_mode_survives_legacy_stdout_with_non_ascii_path(
+        self, tmp_path: Path, exe: str | None
+    ):
+        assert exe is not None
+        project = _make_feature_project(tmp_path)
+        name = "002-é-后台-🚀"
+        try:
+            feature = _add_feature(project, name)
+        except OSError:
+            name = "002-é-后台"
+            feature = _add_feature(project, name)
+        (project / ".specify" / "feature.json").write_text(
+            json.dumps({"feature_directory": f"specs/{name}"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        quoted = "'" + str(PS_SCRIPT).replace("'", "''") + "'"
+        cmd = [
+            exe,
+            "-NoProfile",
+            "-Command",
+            "$previous = [Console]::OutputEncoding; "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding('iso-8859-1'); "
+            f"try {{ & {quoted} -Json }} finally {{ [Console]::OutputEncoding = $previous }}; "
+            "exit $LASTEXITCODE",
+        ]
+
+        result = subprocess.run(cmd, cwd=project, capture_output=True, env=_resolver_env())
+
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        assert result.stdout.isascii(), result.stdout
+        payload = json.loads(result.stdout.decode("utf-8"))
+        assert Path(payload["FEATURE_DIR"]) == feature
+        assert Path(payload["TASKS"]) == feature / "tasks.md"
+        assert payload["AVAILABLE_DOCS"] == ["tasks.md"]
+
+        (feature / "tasks.md").unlink()
+        failed = subprocess.run(cmd, cwd=project, capture_output=True, env=_resolver_env())
+        assert failed.returncode == 1
+        assert failed.stdout.strip() == b""
+
     def test_json_output_matches_python(self, tmp_path: Path):
         project = _make_feature_project(tmp_path)
 
@@ -1013,6 +1071,57 @@ class TestResolveTasksBash:
 
         assert result.returncode == 1
         assert "tasks.md not found" in result.stderr
+
+    @pytest.mark.parametrize("ensure_ascii", [False, True], ids=["raw-utf8", "ascii-escaped"])
+    @pytest.mark.parametrize(
+        ("code_page", "name"),
+        [("cp1252", "001-café"), ("gbk", "001-功能")],
+        ids=["cp1252-latin", "gbk-cjk"],
+    )
+    def test_feature_json_survives_a_legacy_stdout(
+        self, tmp_path: Path, code_page: str, name: str, ensure_ascii: bool
+    ):
+        """Regression: the python3 feature.json parser printed in the code page.
+
+        Without jq, ``read_feature_json_feature_directory`` parses feature.json
+        with python3, whose piped stdout uses the ANSI code page on Windows
+        (cp1252, or GBK on Simplified Chinese systems), so the directory
+        reached bash in that encoding instead of UTF-8. A raw UTF-8
+        feature.json also checks that the parser reads the file as UTF-8:
+        without ``encoding='utf-8'``, Windows decodes it in the code page too.
+        """
+        project = tmp_path / "project"
+        feature = project / "specs" / name
+        feature.mkdir(parents=True)
+        (project / ".specify").mkdir()
+        (project / ".specify" / "feature.json").write_text(
+            json.dumps({"feature_directory": f"specs/{name}"}, ensure_ascii=ensure_ascii),
+            encoding="utf-8",
+        )
+        (feature / "plan.md").write_text("# Plan\n", encoding="utf-8")
+        (feature / "tasks.md").write_text("- [ ] T001 Task\n", encoding="utf-8")
+
+        # A working python3 and a failing jq, so python3 parses feature.json
+        # even on runners that have jq.
+        shim_dir = make_python3_path_shim(tmp_path / "bin")
+        jq_stub = shim_dir / "jq"
+        jq_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+        jq_stub.chmod(0o755)
+        env = {
+            **_resolver_env(),
+            "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PYTHONIOENCODING": code_page,
+        }
+        result = subprocess.run(
+            ["bash", str(SH_SCRIPT), "--json"],
+            cwd=project,
+            capture_output=True,
+            env=env,
+        )
+
+        assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+        payload = json.loads(result.stdout.decode("utf-8"))
+        assert Path(payload["FEATURE_DIR"]).name == name
 
 
 # -- Override contract, across all three twins --------------------------------

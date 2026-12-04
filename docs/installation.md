@@ -3,7 +3,9 @@
 ## Prerequisites
 
 - **Linux/macOS** (or Windows; PowerShell scripts now supported without WSL)
-- AI coding agent: [Claude Code](https://www.anthropic.com/claude-code), [GitHub Copilot](https://code.visualstudio.com/), [CodeBuddy CLI](https://www.codebuddy.cn/docs/cli/installation), [Gemini CLI](https://github.com/google-gemini/gemini-cli), [Pi Coding Agent](https://pi.dev), or [Oh My Pi](https://www.npmjs.com/package/@oh-my-pi/pi-coding-agent)
+- A [supported AI coding agent](integrations/index.md#choose-an-integration).
+  See your integration's page for its installation requirements, or use
+  [`none`](integrations/none.md) for agent-neutral scaffolding.
 - [uv](https://docs.astral.sh/uv/) for package management (recommended) or [pipx](https://pipx.pypa.io/) for persistent installation
 - [Python 3.11+](https://www.python.org/downloads/)
 - [Git](https://git-scm.com/downloads) *(optional — required only when the git extension is enabled)*
@@ -102,6 +104,22 @@ specify init <project_name> --script sh
 specify init <project_name> --script ps
 specify init <project_name> --script py
 ```
+
+#### Preparing for PowerShell 7
+
+Windows PowerShell 5.1 remains supported for now. Its support will be deprecated
+in the next point release; PowerShell 7 is not required yet. To prepare, install
+[PowerShell 7 or later](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows)
+if `pwsh` is not available. On Windows, one option is:
+
+```powershell
+winget install --id Microsoft.PowerShell --source winget
+```
+
+Open a new shell and run `pwsh --version` to confirm the installation. Use
+`pwsh` to run Spec Kit's PowerShell scripts, and update project or CI commands
+that invoke them with `powershell.exe`. PowerShell 7 installs alongside Windows
+PowerShell 5.1.
 
 ### CI and AI Agent Harnesses
 

@@ -8,6 +8,8 @@
       href: overview/history.md
     - name: Core Commands
       href: overview/core.md
+    - name: Environment Variables
+      href: env-vars.md
     - name: MCP Server
       href: overview/mcp.md
     - name: Artifacts
@@ -24,6 +26,8 @@
       href: guides/agentic-sdlc.md
     - name: Spec-Driven Development
       href: quickstart.md
+    - name: Cheat Sheet
+      href: cheat-sheet.md
     - name: SDD Command Reference
       href: reference/agentic-sdd.md
     - name: Bug Fixing
@@ -63,9 +67,9 @@
       href: how-to/complex-features.md
     - name: Break down large features
       href: how-to/spec-of-specs.md
-    - name: Choose a persistence model
-      href: how-to/spec-persistence.md
-    - name: Maintain specifications after delivery
+    - name: Persist specifications
+      href: how-to/persisting-specs.md
+    - name: Evolve specifications
       href: how-to/evolving-specs.md
     - name: Adapt Spec Kit to your process
       href: how-to/customization.md
@@ -82,6 +86,8 @@
       href: integrations/index.md
     - name: CLI Reference
       href: integrations/cli.md
+    - name: API Reference
+      href: integrations/api.md
     - name: Catalogs and External Adapters
       href: integrations/catalog.md
     - name: Contributing Integrations
@@ -135,6 +141,8 @@
       href: workflows/api.md
     - name: Expressions
       href: workflows/expressions.md
+    - name: Workflow Functions
+      href: workflows/functions.md
     - name: Overlays
       href: workflows/overlays.md
     - name: Catalogs

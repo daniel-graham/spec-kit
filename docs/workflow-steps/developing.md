@@ -59,17 +59,23 @@ Every source is validated identically before anything is committed:
   10 MiB per archive member. Catalog files have a 50 MiB per-response bound.
 - Installation validates and copies the package but does **not** import or
   execute `__init__.py`. Installed custom step modules are loaded during startup
-  of `workflow add`, `workflow run`, and `workflow resume`, before any particular
-  custom step necessarily executes.
+  of `workflow add`, `workflow update`, `workflow run`, and `workflow resume`,
+  even before checking for workflow updates or executing a particular custom
+  step.
 
 > **Security note:** Loading a custom step runs its Python with **your**
 > privileges. Only install and retain step packages from sources you trust.
 
 ## Implement a custom step
 
-Subclass `StepBase`, give the package and implementation the same `type_key`, and return explicit status, outputs, and errors. Override `validate()` and guard invalid configuration in `execute()` too: execution does not automatically call the validator.
+Follow the [Python API reference](api.md): subclass `StepBase`, give the
+package and implementation the same `type_key`, and return explicit status,
+outputs, and errors. Override `validate()` and guard invalid configuration
+in `execute()` too: execution does not automatically call the validator.
 
-The registry shares a single instance of each type. Concurrent fan-out can call it from several threads, so keep execution stateless and thread-safe; store per-run data in `config` and `context`, not `self`. Let the engine own checkpoints and lifecycle transitions.
+A step instance can be called from several threads during concurrent fan-out,
+so keep execution stateless and thread-safe; store per-run data in `config`
+and `context`, not `self`. Let the engine own checkpoints and lifecycle transitions.
 
 Use `specify workflow step add my-step --dev ./my-step` for local iteration and `--force` after editing. See the [step installation reference](cli.md#step-management) for source validation and replacement failure behavior.
 
@@ -90,9 +96,8 @@ such steps are not installable offline. See the [bundle offline limits](../bundl
 ## See also
 
 - [Step overview](overview.md)
-- [Python API and registry](api.md)
+- [Python API reference](api.md)
 - [Step installation CLI](cli.md)
 - [Publishing steps](publishing.md)
 - [Community step submission](../community/workflow-steps.md)
 - [Workflow execution and resume](../workflows/api.md#execution-model)
-- [Contributor step design](https://github.com/github/spec-kit/blob/main/design/workflow-step.md)
