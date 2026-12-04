@@ -11,12 +11,15 @@ from tests.parity_helpers import (
     HAS_POWERSHELL,
     POWERSHELL_EXE,
     bash_cmd,
+    break_wrap_layer,
     clean_env,
+    install_composition_stack,
     install_scripts,
     json_stdout,
     make_repo,
     normalize_repo_paths,
     ps_cmd,
+    ps_legacy_stdout_cmd,
     py_cmd,
     run,
     write_feature_json,
@@ -24,6 +27,21 @@ from tests.parity_helpers import (
 
 SCRIPT = "setup-plan"
 TEMPLATE_BODY = "# Plan Template\n\nBody.\n"
+PORTS = [
+    pytest.param("bash", marks=requires_bash),
+    pytest.param(
+        "powershell",
+        marks=pytest.mark.skipif(not HAS_POWERSHELL, reason="no PowerShell available"),
+    ),
+    pytest.param("python"),
+]
+
+
+def _command(repo: Path, port: str, json_mode: bool) -> list[str]:
+    if port == "powershell":
+        return ps_cmd(repo, SCRIPT, *(("-Json",) if json_mode else ()))
+    command = bash_cmd if port == "bash" else py_cmd
+    return command(repo, SCRIPT, *(("--json",) if json_mode else ()))
 
 
 def _setup_repo(tmp_path: Path, name: str = "proj", template: bool = True) -> Path:
@@ -43,6 +61,125 @@ def repo(tmp_path: Path) -> Path:
     return _setup_repo(tmp_path)
 
 
+def test_python_json_preserves_non_ascii_feature_on_legacy_stdout(repo: Path) -> None:
+    feature = repo / "specs/001-功能"
+    feature.mkdir()
+    write_feature_json(repo, "specs/001-功能")
+    env = clean_env()
+    env["PYTHONIOENCODING"] = "cp1252"
+
+    result = run(py_cmd(repo, SCRIPT, "--json"), repo, env)
+
+    assert result.returncode == 0, result.stderr
+    payload = json_stdout(result)
+    assert payload["BRANCH"] == "001-功能"
+    assert Path(payload["FEATURE_DIR"]) == feature
+    assert Path(payload["FEATURE_SPEC"]) == feature / "spec.md"
+    assert Path(payload["IMPL_PLAN"]) == feature / "plan.md"
+    template = repo / ".specify" / "templates" / "plan-template.md"
+    assert (feature / "plan.md").read_bytes() == template.read_bytes()
+
+
+@pytest.mark.skipif(not HAS_POWERSHELL, reason="no PowerShell available")
+def test_powershell_json_preserves_non_ascii_feature_on_legacy_stdout(repo: Path) -> None:
+    feature = repo / "specs/001-功能"
+    feature.mkdir()
+    write_feature_json(repo, "specs/001-功能")
+
+    result = run(ps_legacy_stdout_cmd(repo, SCRIPT, "-Json"), repo)
+
+    assert result.returncode == 0, result.stderr
+    payload = json_stdout(result)
+    assert payload["BRANCH"] == "001-功能"
+    assert Path(payload["FEATURE_DIR"]) == feature
+    assert Path(payload["IMPL_PLAN"]) == feature / "plan.md"
+
+
+@pytest.mark.parametrize("port", PORTS)
+@pytest.mark.parametrize("json_mode", [True, False], ids=["json", "text"])
+@pytest.mark.parametrize("template_state", ["missing", "empty", "empty_override"])
+def test_plan_template_failure_and_retry(
+    tmp_path: Path, port: str, json_mode: bool, template_state: str
+) -> None:
+    repo = _setup_repo(tmp_path, template=False)
+    template = repo / ".specify" / "templates" / "plan-template.md"
+    if template_state != "missing":
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"")
+        if template_state == "empty_override":
+            template.write_bytes(TEMPLATE_BODY.encode("utf-8"))
+            template = template.parent / "overrides" / template.name
+            template.parent.mkdir()
+            template.write_bytes(b"")
+    plan = repo / "specs" / "001-my-feature" / "plan.md"
+
+    result = run(_command(repo, port, json_mode), repo)
+
+    diagnostic = "not found" if template_state == "missing" else "is empty"
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == (
+        f"ERROR: Plan template {diagnostic}; no new plan.md was created.\n"
+        "Restore a valid plan template and rerun plan setup.\n"
+    )
+    assert not plan.exists()
+
+    template.parent.mkdir(parents=True, exist_ok=True)
+    template.write_bytes(TEMPLATE_BODY.encode("utf-8"))
+    retry = run(_command(repo, port, json_mode), repo)
+
+    assert retry.returncode == 0, retry.stderr
+    assert plan.read_bytes() == TEMPLATE_BODY.encode("utf-8")
+    if json_mode:
+        assert sorted(json_stdout(retry)) == [
+            "BRANCH", "FEATURE_DIR", "FEATURE_SPEC", "IMPL_PLAN"
+        ]
+    else:
+        assert "IMPL_PLAN: " in retry.stdout
+
+
+@pytest.mark.parametrize("port", PORTS)
+@pytest.mark.parametrize("json_mode", [True, False], ids=["json", "text"])
+@pytest.mark.parametrize("template_state", ["missing", "empty", "valid"])
+@pytest.mark.parametrize("body", [b"", b"# Existing plan\n"], ids=["empty", "nonempty"])
+def test_existing_plan_is_preserved(
+    tmp_path: Path, port: str, json_mode: bool, template_state: str, body: bytes
+) -> None:
+    repo = _setup_repo(tmp_path, template=False)
+    if template_state != "missing":
+        template = repo / ".specify" / "templates" / "plan-template.md"
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"" if template_state == "empty" else TEMPLATE_BODY.encode())
+    plan = repo / "specs" / "001-my-feature" / "plan.md"
+    plan.write_bytes(body)
+    before = plan.stat().st_mtime_ns
+
+    result = run(_command(repo, port, json_mode), repo)
+
+    assert result.returncode == 0, result.stderr
+    assert plan.read_bytes() == body
+    assert plan.stat().st_mtime_ns == before
+    status = result.stderr if json_mode else result.stdout
+    assert "already exists" in status
+    assert "skipping template copy" in status
+    if json_mode:
+        assert "IMPL_PLAN" in json_stdout(result)
+
+
+@pytest.mark.parametrize("port", PORTS)
+@pytest.mark.parametrize("json_mode", [True, False], ids=["json", "text"])
+def test_whitespace_plan_template_is_not_empty(
+    repo: Path, port: str, json_mode: bool
+) -> None:
+    body = b" \t\n\n"
+    (repo / ".specify" / "templates" / "plan-template.md").write_bytes(body)
+
+    result = run(_command(repo, port, json_mode), repo)
+
+    assert result.returncode == 0, result.stderr
+    assert (repo / "specs" / "001-my-feature" / "plan.md").read_bytes() == body
+
+
 @requires_bash
 def test_python_fresh_copy_matches_bash(tmp_path: Path) -> None:
     repo_a = _setup_repo(tmp_path, "proj-a")
@@ -60,7 +197,57 @@ def test_python_fresh_copy_matches_bash(tmp_path: Path) -> None:
     )
     for repo in (repo_a, repo_b):
         plan = repo / "specs" / "001-my-feature" / "plan.md"
-        assert plan.read_text(encoding="utf-8") == TEMPLATE_BODY
+        assert plan.read_bytes() == TEMPLATE_BODY.encode("utf-8")
+
+
+@requires_bash
+def test_all_variants_materialize_composed_plan_template(tmp_path: Path) -> None:
+    repos = [
+        _setup_repo(tmp_path, "bash"),
+        _setup_repo(tmp_path, "powershell"),
+        _setup_repo(tmp_path, "python"),
+    ]
+    expected = ""
+    for current in repos:
+        expected = install_composition_stack(
+            current, "plan-template", TEMPLATE_BODY
+        )
+
+    results = [
+        run(bash_cmd(repos[0], SCRIPT, "--json"), repos[0]),
+        run(py_cmd(repos[2], SCRIPT, "--json"), repos[2]),
+    ]
+    checked_repos = [repos[0], repos[2]]
+    if HAS_POWERSHELL:
+        results.insert(1, run(ps_cmd(repos[1], SCRIPT, "-Json"), repos[1]))
+        checked_repos.insert(1, repos[1])
+
+    assert all(result.returncode == 0 for result in results)
+    for current in checked_repos:
+        assert (
+            current / "specs" / "001-my-feature" / "plan.md"
+        ).read_text(encoding="utf-8") == expected
+
+
+@requires_bash
+def test_all_variants_fail_for_broken_plan_composition(tmp_path: Path) -> None:
+    repos = [
+        _setup_repo(tmp_path, "bash"),
+        _setup_repo(tmp_path, "powershell"),
+        _setup_repo(tmp_path, "python"),
+    ]
+    for current in repos:
+        install_composition_stack(current, "plan-template", TEMPLATE_BODY)
+        break_wrap_layer(current, "plan-template")
+
+    results = [
+        run(bash_cmd(repos[0], SCRIPT, "--json"), repos[0]),
+        run(py_cmd(repos[2], SCRIPT, "--json"), repos[2]),
+    ]
+    if HAS_POWERSHELL:
+        results.append(run(ps_cmd(repos[1], SCRIPT, "-Json"), repos[1]))
+
+    assert all(result.returncode != 0 for result in results)
 
 
 @requires_bash
@@ -80,7 +267,7 @@ def test_python_existing_plan_matches_bash(repo: Path, args: tuple[str, ...]) ->
 
 @requires_bash
 @pytest.mark.skipif(not HAS_POWERSHELL, reason="no PowerShell available")
-def test_all_variants_ignore_extra_arguments(tmp_path: Path) -> None:
+def test_all_variants_reject_unknown_options(tmp_path: Path) -> None:
     repos = [
         _setup_repo(tmp_path, "bash"),
         _setup_repo(tmp_path, "powershell"),
@@ -91,13 +278,15 @@ def test_all_variants_ignore_extra_arguments(tmp_path: Path) -> None:
     ps = run(ps_cmd(repos[1], SCRIPT, "-Json", "--bogus"), repos[1])
     py = run(py_cmd(repos[2], SCRIPT, "--json", "--bogus"), repos[2])
 
-    assert bash.returncode == ps.returncode == py.returncode == 0
-    assert normalize_repo_paths(bash.stdout, repos[0]) == normalize_repo_paths(
-        ps.stdout, repos[1]
-    ) == normalize_repo_paths(py.stdout, repos[2])
-    assert normalize_repo_paths(bash.stderr, repos[0]) == normalize_repo_paths(
-        ps.stderr, repos[1]
-    ) == normalize_repo_paths(py.stderr, repos[2])
+    assert bash.returncode == ps.returncode == py.returncode == 1
+    assert bash.stdout == ps.stdout == py.stdout == ""
+    assert bash.stderr == ps.stderr == py.stderr == (
+        "ERROR: Unknown option '--bogus'\n"
+    )
+    assert all(
+        not (current / "specs" / "001-my-feature" / "plan.md").exists()
+        for current in repos
+    )
 
 
 @requires_bash
@@ -108,24 +297,44 @@ def test_python_missing_template_matches_bash(tmp_path: Path) -> None:
     bash = run(bash_cmd(repo_a, SCRIPT, "--json"), repo_a)
     py = run(py_cmd(repo_b, SCRIPT, "--json"), repo_b)
 
-    assert py.returncode == bash.returncode == 0
+    assert py.returncode == bash.returncode == 1
+    assert py.stdout == bash.stdout == ""
     assert normalize_repo_paths(py.stderr, repo_b) == normalize_repo_paths(
         bash.stderr, repo_a
     )
     for repo in (repo_a, repo_b):
         plan = repo / "specs" / "001-my-feature" / "plan.md"
-        assert plan.read_text(encoding="utf-8") == ""
+        assert not plan.exists()
+
+    for repo in (repo_a, repo_b):
+        templates = repo / ".specify" / "templates"
+        templates.mkdir(parents=True)
+        (templates / "plan-template.md").write_text(TEMPLATE_BODY, encoding="utf-8")
+
+    bash_retry = run(bash_cmd(repo_a, SCRIPT, "--json"), repo_a)
+    py_retry = run(py_cmd(repo_b, SCRIPT, "--json"), repo_b)
+    assert py_retry.returncode == bash_retry.returncode == 0
+    for repo in (repo_a, repo_b):
+        assert (
+            repo / "specs" / "001-my-feature" / "plan.md"
+        ).read_text(encoding="utf-8") == TEMPLATE_BODY
 
 
 @requires_bash
 @pytest.mark.parametrize(
-    "registry",
+    ("registry", "expected"),
     [
-        '{"presets": {"alpha": {"priority": "high"}, "beta": {"priority": 1}}}',
-        '{"presets": {"alpha": {"priority": 2}, "beta": {"priority": 1}, "gamma": {"priority": null}}}',
-        "[]",
-        '{"presets":[]}',
-        '{"presets":null}',
+        (
+            '{"presets": {"alpha": {"priority": "high"}, "beta": {"priority": 1}}}',
+            "# beta plan\n",
+        ),
+        (
+            '{"presets": {"alpha": {"priority": 2}, "beta": {"priority": 1}, "gamma": {"priority": null}}}',
+            "# beta plan\n",
+        ),
+        ("[]", "# alpha plan\n"),
+        ('{"presets":[]}', "# alpha plan\n"),
+        ('{"presets":null}', "# alpha plan\n"),
     ],
     ids=[
         "mixed_priorities",
@@ -135,10 +344,10 @@ def test_python_missing_template_matches_bash(tmp_path: Path) -> None:
         "null_presets",
     ],
 )
-def test_all_variants_broken_registry_falls_back_to_dir_scan(
-    tmp_path: Path, registry: str
+def test_all_variants_normalize_or_fallback_for_registry(
+    tmp_path: Path, registry: str, expected: str
 ) -> None:
-    """Malformed registries fall back to the alphabetical directory scan."""
+    """Priorities normalize canonically; malformed shapes fall back to directories."""
     repos = [
         _setup_repo(tmp_path, "bash", template=False),
         _setup_repo(tmp_path, "powershell", template=False),
@@ -183,7 +392,7 @@ def test_all_variants_broken_registry_falls_back_to_dir_scan(
     ) == 1
     for _, repo in results:
         plan = repo / "specs" / "001-my-feature" / "plan.md"
-        assert plan.read_text(encoding="utf-8") == "# alpha plan\n"
+        assert plan.read_text(encoding="utf-8") == expected
 
 
 @pytest.mark.skipif(not HAS_POWERSHELL, reason="no PowerShell available")
@@ -314,3 +523,57 @@ def test_python_json_output_matches_powershell(repo: Path) -> None:
 
     assert py.returncode == ps.returncode == 0
     assert json_stdout(py) == json_stdout(ps)
+
+
+@requires_bash
+@pytest.mark.parametrize("args", [("--json",), ()], ids=["json", "text"])
+def test_all_variants_emit_feature_dir_not_specs_dir(
+    repo: Path, args: tuple[str, ...]
+) -> None:
+    r"""Pin the output key name, not just cross-port agreement.
+
+    The other tests here compare the ports against each other, so all three
+    could regress to ``SPECS_DIR`` together and still pass. This asserts the
+    contract absolutely: the key is ``FEATURE_DIR``, it carries the feature
+    directory rather than the specs root, and the old name is gone.
+    ``SPECS_DIR`` means the specs root in ``create-new-feature.sh``, so
+    re-emitting it here would reintroduce one name for two paths.
+
+    The value is matched by suffix because the ports legitimately differ in
+    path flavour -- under MSYS bash reports ``/tmp/...`` where the Python and
+    PowerShell ports report ``C:\...``. The suffix still separates
+    ``specs/001-my-feature`` from a bare ``specs``, which is the regression
+    this guards.
+    """
+    json_mode = args == ("--json",)
+    suffix = ("specs", "001-my-feature")
+
+    commands = [bash_cmd(repo, SCRIPT, *args), py_cmd(repo, SCRIPT, *args)]
+    if HAS_POWERSHELL:
+        commands.append(ps_cmd(repo, SCRIPT, *(("-Json",) if json_mode else ())))
+
+    for cmd in commands:
+        result = run(cmd, repo)
+        assert result.returncode == 0, result.stderr
+        assert "SPECS_DIR" not in result.stdout
+
+        if json_mode:
+            payload = json_stdout(result)
+            assert isinstance(payload, dict)
+            assert sorted(payload) == [
+                "BRANCH",
+                "FEATURE_DIR",
+                "FEATURE_SPEC",
+                "IMPL_PLAN",
+            ]
+            value = payload["FEATURE_DIR"]
+        else:
+            lines = dict(
+                line.split(": ", 1)
+                for line in result.stdout.splitlines()
+                if ": " in line
+            )
+            assert "FEATURE_DIR" in lines
+            value = lines["FEATURE_DIR"]
+
+        assert tuple(value.replace("\\", "/").rstrip("/").split("/")[-2:]) == suffix
