@@ -133,10 +133,12 @@ def replace_section(
     headings: list[tuple[int, str, int, int, int]] = []
     fence_marker = ""
     fence_length = 0
-    metadata = content.startswith(("---\n", "---\r\n"))
-    offset = 0
+    in_html_comment = False
+    # Scan past a UTF-8 BOM while keeping offsets in the original content.
+    offset = 1 if content.startswith("\ufeff") else 0
+    metadata = re.match(r"---[ \t]*(?:\r\n|\r|\n)", content[offset:]) is not None
     for number, line in enumerate(
-        re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", content), 1
+        re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", content[offset:]), 1
     ):
         start = offset
         offset += len(line)
@@ -149,6 +151,9 @@ def replace_section(
             closing = re.fullmatch(r" {0,3}(`+|~+)[ \t]*", text)
             if closing and closing[1][0] == fence_marker and len(closing[1]) >= fence_length:
                 fence_marker = ""
+            continue
+        if in_html_comment or re.match(r" {0,3}<!--", text):
+            in_html_comment = "-->" not in text
             continue
         opening = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", text)
         if opening and not (opening[1][0] == "`" and "`" in opening[2]):
@@ -190,9 +195,8 @@ def replace_section(
         and not content.endswith(("\n", "\r"))
         and not replacement.startswith(("\n", "\r"))
     ):
-        last_newline = content.rfind("\n")
-        separator = "\r\n" if last_newline > 0 and content[last_newline - 1] == "\r" else "\n"
-        replacement = separator + replacement
+        last_newline = re.search(r"(\r\n|\r|\n)[^\r\n]*\Z", content)
+        replacement = (last_newline[1] if last_newline else "\n") + replacement
     if (
         replacement
         and body_end < len(content)
